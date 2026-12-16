@@ -27,6 +27,7 @@ import {
 import { interpolateRoute } from './engine/interpolate';
 import { emitDwell, emitLongIdleDwell } from './engine/dwell';
 import { overrunAllowanceHours } from './engine/shift-overrun';
+import { dayBudget, overnightMinutes } from './engine/work-week';
 
 export type {
   TelemetryPoint, TripRecord, GenerationEvent, POI, RouteGeometry,
@@ -62,6 +63,8 @@ interface VehicleDayResult {
   failures: number;
   unroutable: number;
   busyUntilDayOffset?: number;
+  /** On-duty minutes worked this vehicle-day, overnight rest excluded. */
+  dutyMinutes?: number;
 }
 
 // `fleet` is REQUIRED and must be the SAME array that was written to DIM_FLEET.
@@ -152,6 +155,21 @@ export async function* generateTelemetry(
   const tripsByVehicle = new Map<string, number>();
   const unroutablePoiIds = new Set<string>();
   const busyUntil = new Map<string, number>();
+  // Per-vehicle duty minutes by day offset, for the weekly budget. Safe to read
+  // inside a worker because every vehicle-day of day N settles before day N+1
+  // is dispatched.
+  const dutyLedger = new Map<string, number[]>();
+  const recordDuty = (r: VehicleDayResult, dayOffset: number) => {
+    if (!r.dutyMinutes) return;
+    const ledger = dutyLedger.get(r.vehicleId) ?? [];
+    ledger[dayOffset] = (ledger[dayOffset] ?? 0) + r.dutyMinutes;
+    // Days a spilled trip reserved are worked days, not rest days, for the
+    // consecutive-days rule. Their minutes are already on the start day.
+    for (let d = dayOffset + 1; d <= (r.busyUntilDayOffset ?? dayOffset); d++) {
+      ledger[d] = Math.max(ledger[d] ?? 0, 0.001);
+    }
+    dutyLedger.set(r.vehicleId, ledger);
+  };
   const MAX_CONSECUTIVE_FAILURES = 25;
   const MIN_ATTEMPTS_BEFORE_STOP = 20;
   // Fewer retries on continent-scale regions: each retry is a full ORS call, and
@@ -263,6 +281,12 @@ export async function* generateTelemetry(
     if (memberRng() > operatingRate) {
       return { vehicleId: member.vehicle_id, points, trips, successes, failures, unroutable };
     }
+    // Weekly budget AFTER the operating-rate draw, so the RNG sequence - and
+    // therefore every preset without a work_week block - is unchanged.
+    const budget = dayBudget(dutyLedger.get(member.vehicle_id) ?? [], dayOffset, config.work_week);
+    if (!budget.canWork) {
+      return { vehicleId: member.vehicle_id, points, trips, successes, failures, unroutable };
+    }
 
     const shiftStart = member.shift_start;
     const lifecycle: VehicleLifecycle = {
@@ -360,8 +384,22 @@ export async function* generateTelemetry(
       return true;
     }
 
+    const dayStartMs = lifecycle.currentTime.getTime();
+    let restMin = 0;
+    let restScan = 0;
+    const dutyMinSoFar = () => {
+      const r = overnightMinutes(points, restScan);
+      restMin += r.minutes;
+      restScan = r.next;
+      return (lifecycle.currentTime.getTime() - dayStartMs) / 60000 - restMin;
+    };
+
     for (let t = 0; t < numTrips; t++) {
       if (abortSignal?.aborted) break;
+      // WEEKLY cap - hard, like the legal driving cap below: no new job once the
+      // rolling-window duty budget is spent. Checked before the job starts, so
+      // the job in progress is always finished.
+      if (dutyMinSoFar() >= budget.remainingMin) break;
       const shiftEnd = member.shift_end < member.shift_start ? member.shift_end + 24 : member.shift_end;
       const currentHour = lifecycle.currentTime.getUTCHours() + (lifecycle.currentTime.getUTCHours() < member.shift_start ? 24 : 0);
       // ROSTER boundary - soft. Exceeding it is ordinary overtime, so the vehicle
@@ -591,6 +629,12 @@ export async function* generateTelemetry(
       busyUntilDayOffset = dayOffset + daysConsumed;
     }
 
+    // Duty for the weekly budget, measured here for the same reason as the
+    // reservation above: after the return-to-base leg (real work), before the
+    // idle heartbeat (parked at base, not duty). A day with no trip is not a
+    // worked day.
+    const dutyMinutes = trips.length > 0 ? Math.max(0, dutyMinSoFar()) : 0;
+
     // End-of-day idle heartbeat, CLAMPED to the next shift start.
     //
     // This emitter is trip-less and knows nothing about trip activity, and its
@@ -623,7 +667,7 @@ export async function* generateTelemetry(
 
     return {
       vehicleId: member.vehicle_id, points, trips, successes, failures, unroutable,
-      busyUntilDayOffset,
+      busyUntilDayOffset, dutyMinutes,
     };
   }
 
@@ -682,6 +726,7 @@ export async function* generateTelemetry(
       if (result.busyUntilDayOffset != null) {
         busyUntil.set(result.vehicleId, result.busyUntilDayOffset);
       }
+      recordDuty(result, dayOffset);
 
       // Emit trips immediately (they are small; consumer batches them at 50)
       for (const trip of result.trips) {
@@ -733,6 +778,7 @@ export async function* generateTelemetry(
             if (rest.busyUntilDayOffset != null) {
               busyUntil.set(rest.vehicleId, rest.busyUntilDayOffset);
             }
+            recordDuty(rest, dayOffset);
             for (const trip of rest.trips) yield { type: 'trip', record: trip };
             if (rest.points.length > 0) {
               totalPoints += rest.points.length;

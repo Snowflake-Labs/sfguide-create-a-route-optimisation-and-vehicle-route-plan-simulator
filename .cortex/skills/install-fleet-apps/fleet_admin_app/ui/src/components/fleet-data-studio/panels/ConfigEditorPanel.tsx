@@ -208,6 +208,16 @@ export default function ConfigEditorPanel(props: Props) {
             </div>
           ))}
 
+          {/* The weekly budget is mode-agnostic too: it is what keeps realised
+              weekly hours under the 60h/7-day (70h/8-day) federal limit. */}
+          {renderSection('work_week', 'Work Week / Hours of Service', (
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+              {renderField('Max Duty Hours per Window', 'work_week.max_duty_hours')}
+              {renderField('Window (days)', 'work_week.window_days')}
+              {renderField('Max Consecutive Work Days', 'work_week.max_consecutive_days')}
+            </div>
+          ))}
+
           {activeVehicleType === 'ebike' && renderSection('battery', 'Battery', (
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
               {renderField('Range (km)', 'battery.range_km')}

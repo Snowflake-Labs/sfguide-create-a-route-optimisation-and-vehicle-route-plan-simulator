@@ -176,7 +176,16 @@ CREATE TABLE IF NOT EXISTS FLEET_APP.LABOR.LABOR_CONFIG (
   --   last real day scores 99.5% and 111.3% of median, the taper 1.1% to 38.0%).
   --   Because half of all days are at or above the median by definition, some day
   --   always qualifies, so this can never trim a dataset down to nothing.
-  SUBSTANTIVE_DAY_MIN_SHARE FLOAT
+  SUBSTANTIVE_DAY_MIN_SHARE FLOAT,
+  -- EXPECTED_WORK_DAYS - how many days a week an operator is expected to work,
+  --   used by the current-week projection. The projection used to extrapolate
+  --   hours-so-far / days-elapsed * 7, i.e. it assumed every operator works all
+  --   seven days: a driver on five 10h days read 70h by Friday and a UsTexas
+  --   HGV driver projected to 111h on average (168h, the clamp, at the top).
+  --   That is the number an industry reviewer read as "80-100h a week, over the
+  --   federal maximum". 5 is the norm for short haul; a long-haul fleet running
+  --   6-day rotations should override it per (region, vehicle type).
+  EXPECTED_WORK_DAYS        FLOAT
 )
 COMMENT='{"origin":"sf_sit-is-fleet","name":"oss-labor-overtime","version":{"major":1,"minor":0},"attributes":{"is_quickstart":1,"source":"sql"}}';
 
@@ -235,6 +244,24 @@ $$;
 CALL FLEET_APP.LABOR._ADD_SUBSTANTIVE_SHARE_IF_MISSING();
 DROP PROCEDURE IF EXISTS FLEET_APP.LABOR._ADD_SUBSTANTIVE_SHARE_IF_MISSING();
 
+-- EXPECTED_WORK_DAYS: its own migration wave, so its own guard (see above).
+CREATE OR REPLACE PROCEDURE FLEET_APP.LABOR._ADD_EXPECTED_DAYS_IF_MISSING()
+RETURNS VARCHAR
+LANGUAGE SQL
+COMMENT = '{"origin":"sf_sit-is-fleet","name":"oss-labor-overtime","version":{"major":1,"minor":0},"attributes":{"is_quickstart":1,"source":"sql"}}'
+EXECUTE AS CALLER
+AS
+$$
+BEGIN
+  ALTER TABLE FLEET_APP.LABOR.LABOR_CONFIG ADD COLUMN EXPECTED_WORK_DAYS FLOAT;
+  RETURN 'added';
+EXCEPTION
+  WHEN OTHER THEN RETURN 'already present';
+END;
+$$;
+CALL FLEET_APP.LABOR._ADD_EXPECTED_DAYS_IF_MISSING();
+DROP PROCEDURE IF EXISTS FLEET_APP.LABOR._ADD_EXPECTED_DAYS_IF_MISSING();
+
 -- Idempotent seed of the global default row only. Per-region overrides are
 -- operator-owned and are never touched by a redeploy.
 DELETE FROM FLEET_APP.LABOR.LABOR_CONFIG WHERE REGION = '*' AND VEHICLE_TYPE = '*';
@@ -243,10 +270,25 @@ INSERT INTO FLEET_APP.LABOR.LABOR_CONFIG
    OT_MULTIPLIER, WEEK_START_DOW, CONTRACTED_HOURS_PER_WEEK, HOURLY_RATE_MIN, HOURLY_RATE_MAX,
    TEAM_COUNT, CURRENCY_CODE,
    DOT_ONDUTY_LIMIT_7D, DOT_ONDUTY_LIMIT_8D, DS_MAX_DRIVE_SHARE, DS_RADIUS_MILES,
-   GVWR_OT_THRESHOLD_TONNES, SUBSTANTIVE_DAY_MIN_SHARE)
+   GVWR_OT_THRESHOLD_TONNES, SUBSTANTIVE_DAY_MIN_SHARE, EXPECTED_WORK_DAYS)
 VALUES
   ('*', '*', 240, 40, 50, 60, 1.5, 7, 40, 22.0, 34.0, 8, 'USD',
-   60, 70, 0.50, 100, 4.536, 0.50);
+   60, 70, 0.50, 100, 4.536, 0.50, 5);
+
+-- Long-haul default: a six-day rotation, so the projection expects a sixth day.
+-- Seeded only when absent, so an operator-edited HGV row survives a redeploy.
+-- The duty gap stays at 240: once overnight rests are split out of trips (see
+-- F_FACT_DUTY_PERIOD_SCOPED) there are no 2-4h gaps left in HGV data, so a
+-- tighter gap was measured to change nothing.
+INSERT INTO FLEET_APP.LABOR.LABOR_CONFIG
+  (REGION, VEHICLE_TYPE, DUTY_GAP_MINUTES, OT_THRESHOLD_1, OT_THRESHOLD_2, OT_THRESHOLD_3,
+   OT_MULTIPLIER, WEEK_START_DOW, CONTRACTED_HOURS_PER_WEEK, HOURLY_RATE_MIN, HOURLY_RATE_MAX,
+   TEAM_COUNT, CURRENCY_CODE,
+   DOT_ONDUTY_LIMIT_7D, DOT_ONDUTY_LIMIT_8D, DS_MAX_DRIVE_SHARE, DS_RADIUS_MILES,
+   GVWR_OT_THRESHOLD_TONNES, SUBSTANTIVE_DAY_MIN_SHARE, EXPECTED_WORK_DAYS)
+SELECT '*', 'hgv', 240, 40, 50, 60, 1.5, 7, 40, 22.0, 34.0, 8, 'USD',
+       60, 70, 0.50, 100, 4.536, 0.50, 6
+WHERE NOT EXISTS (SELECT 1 FROM FLEET_APP.LABOR.LABOR_CONFIG WHERE REGION = '*' AND VEHICLE_TYPE = 'hgv');
 
 -- ---------------------------------------------------------------------------
 -- F_DIM_LABOR_OPERATOR_SCOPED - the driver, with the commercial attributes the
@@ -388,10 +430,88 @@ RETURNS TABLE (
 COMMENT='{"origin":"sf_sit-is-fleet","name":"oss-labor-overtime","version":{"major":1,"minor":0},"attributes":{"is_quickstart":1,"source":"sql"}}'
 AS
 $$
-  WITH trips AS (
-    SELECT DRIVER_ID, TRIP_START, TRIP_END, DURATION_MINUTES, DISTANCE_KM, REGION, VEHICLE_TYPE
+  WITH raw_trips AS (
+    SELECT TRIP_ID, DRIVER_ID, TRIP_START, TRIP_END, DURATION_MINUTES, DISTANCE_KM, REGION, VEHICLE_TYPE
     FROM TABLE(FLEET_APP.UNIFIED_FLEET.F_VW_FACT_TRIPS_SCOPED(P_REGION, P_DATASET_ID))
     WHERE TRIP_START IS NOT NULL AND TRIP_END IS NOT NULL AND TRIP_END > TRIP_START
+  ),
+  -- OVERNIGHT REST IS NOT DUTY. The HGV generator places the 10-11h sleeper
+  -- break INSIDE a trip (interpolate.ts, interpolateRouteHgvHos), so TRIP_END -
+  -- TRIP_START and DURATION_MINUTES both include it, no inter-trip gap ever
+  -- opens, and the span rule below counted the sleep as paid time. Measured on
+  -- UsTexas: duty periods averaged 38.9h with a max of 87.8h, and 316 of 1,065
+  -- trips carried a rest of 9.9-11.0h. Each run of consecutive OVERNIGHT pings
+  -- (pings within 30 min of each other) is one rest interval. Only trips longer
+  -- than 9h can hold one, so the telemetry read is restricted to those.
+  long_trips AS (
+    SELECT TRIP_ID, REGION, VEHICLE_TYPE FROM raw_trips WHERE DURATION_MINUTES > 540
+  ),
+  rest_pings AS (
+    SELECT tm.REGION, tm.VEHICLE_TYPE, tm.TRIP_ID, tm.TS,
+           IFF(DATEDIFF('minute',
+                 LAG(tm.TS) OVER (PARTITION BY tm.REGION, tm.VEHICLE_TYPE, tm.TRIP_ID ORDER BY tm.TS),
+                 tm.TS) <= 30, 0, 1) AS NEW_RUN
+    FROM TABLE(FLEET_APP.UNIFIED_FLEET.F_VW_FACT_VEHICLE_TELEMETRY_SCOPED(P_REGION, P_DATASET_ID)) tm
+    JOIN long_trips lt
+      ON lt.TRIP_ID = tm.TRIP_ID
+     AND EQUAL_NULL(lt.REGION, tm.REGION) AND EQUAL_NULL(lt.VEHICLE_TYPE, tm.VEHICLE_TYPE)
+    WHERE tm.STATUS = 'OVERNIGHT'
+  ),
+  rests AS (
+    SELECT REGION, VEHICLE_TYPE, TRIP_ID, MIN(TS) AS REST_START, MAX(TS) AS REST_END
+    FROM (
+      SELECT p.*, SUM(NEW_RUN) OVER (
+               PARTITION BY REGION, VEHICLE_TYPE, TRIP_ID ORDER BY TS
+               ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS RUN_ID
+      FROM rest_pings p
+    )
+    GROUP BY REGION, VEHICLE_TYPE, TRIP_ID, RUN_ID
+    HAVING MAX(TS) > MIN(TS)
+  ),
+  -- A trip with N rests becomes N+1 work pieces: [start, rest1), [rest1 end,
+  -- rest2), ..., [restN end, end]. A trip with no rest is one piece, identical to
+  -- the trip, so every non-HGV dataset passes through unchanged. Sessionizing
+  -- pieces instead of trips means a 10h rest is a gap above DUTY_GAP_MINUTES and
+  -- closes the duty period on its own, while PAID_HOURS stays a plain span - so
+  -- the hours-conservation equality in verify_labor_layer.sql still holds.
+  rest_bounds AS (
+    SELECT r.*,
+           LAG(r.REST_END) OVER (PARTITION BY r.REGION, r.VEHICLE_TYPE, r.TRIP_ID ORDER BY r.REST_START) AS PREV_REST_END
+    FROM rests r
+  ),
+  pieces AS (
+    SELECT t.TRIP_ID, t.DRIVER_ID, t.REGION, t.VEHICLE_TYPE, t.TRIP_START, t.TRIP_END, t.DISTANCE_KM,
+           COALESCE(b.PREV_REST_END, t.TRIP_START) AS P_START,
+           b.REST_START                            AS P_END
+    FROM raw_trips t
+    JOIN rest_bounds b
+      ON b.TRIP_ID = t.TRIP_ID
+     AND EQUAL_NULL(b.REGION, t.REGION) AND EQUAL_NULL(b.VEHICLE_TYPE, t.VEHICLE_TYPE)
+    UNION ALL
+    SELECT t.TRIP_ID, t.DRIVER_ID, t.REGION, t.VEHICLE_TYPE, t.TRIP_START, t.TRIP_END, t.DISTANCE_KM,
+           COALESCE(m.LAST_REST_END, t.TRIP_START) AS P_START,
+           t.TRIP_END                              AS P_END
+    FROM raw_trips t
+    LEFT JOIN (
+      SELECT REGION, VEHICLE_TYPE, TRIP_ID, MAX(REST_END) AS LAST_REST_END
+      FROM rests GROUP BY REGION, VEHICLE_TYPE, TRIP_ID
+    ) m
+      ON m.TRIP_ID = t.TRIP_ID
+     AND EQUAL_NULL(m.REGION, t.REGION) AND EQUAL_NULL(m.VEHICLE_TYPE, t.VEHICLE_TYPE)
+  ),
+  -- Pieces stand in for trips from here on. DURATION_MINUTES is the piece span
+  -- (for a rest-free trip that is the trip's own duration, which the generator
+  -- records as exactly its span). Distance is apportioned by span, and the trip
+  -- is counted once, on its first piece, so TRIPS stays an integral trip count.
+  trips AS (
+    SELECT p.DRIVER_ID, p.P_START AS TRIP_START, p.P_END AS TRIP_END,
+           DATEDIFF('second', p.P_START, p.P_END) / 60.0 AS DURATION_MINUTES,
+           p.DISTANCE_KM * DIV0(DATEDIFF('second', p.P_START, p.P_END),
+                                DATEDIFF('second', p.TRIP_START, p.TRIP_END)) AS DISTANCE_KM,
+           IFF(p.P_START = p.TRIP_START, 1, 0) AS IS_TRIP_HEAD,
+           p.REGION, p.VEHICLE_TYPE
+    FROM pieces p
+    WHERE p.P_END > p.P_START
   ),
   scope AS (
     SELECT ANY_VALUE(REGION) AS RG, ANY_VALUE(VEHICLE_TYPE) AS VT FROM trips
@@ -481,7 +601,7 @@ $$
                       - SUM(g.EFF_DRIVE_MIN) / 60.0, 4))::NUMBER(12,4) AS IDLE_HOURS,
     LEAST(1.0, ROUND(DIV0(SUM(g.EFF_DRIVE_MIN) / 60.0,
                           DATEDIFF('second', MIN(g.TRIP_START), MAX(g.TRIP_END)) / 3600.0), 4))::FLOAT AS DRIVE_SHARE,
-    COUNT(*)                                               AS TRIPS,
+    SUM(g.IS_TRIP_HEAD)                                    AS TRIPS,
     ROUND(SUM(g.DISTANCE_KM), 2)::NUMBER(12,2)             AS DISTANCE_KM,
     g.REGION                                               AS REGION,
     FLEET_APP.CORE.REGION_LABEL(g.REGION)                  AS REGION_LABEL,
@@ -533,8 +653,9 @@ $$;
 -- PROJECTION. "Now" is derived from the DATASET, not from CURRENT_TIMESTAMP:
 -- the data is historical, so against wall-clock time every week would be
 -- complete and the projection would be dead. For the week containing that as-of
--- instant, hours are extrapolated by linear daily run rate (hours so far / days
--- elapsed * 7). Completed weeks project to their actual. This is the "it is
+-- instant, hours are extrapolated by the operator's own run rate per day WORKED
+-- over the work days still expected (LABOR_CONFIG.EXPECTED_WORK_DAYS, default
+-- 5). Completed weeks project to their actual. This is the "it is
 -- Tuesday, who will pass 60 by Friday" number.
 --
 -- THE AS-OF INSTANT IS PER REGION AND IS TRIMMED, AND BOTH HALVES ARE LOAD-BEARING.
@@ -660,7 +781,7 @@ $$
     SELECT s.RG, s.VT,
            c.OT_THRESHOLD_1, c.OT_THRESHOLD_2, c.OT_THRESHOLD_3, c.WEEK_START_DOW,
            c.DOT_ONDUTY_LIMIT_7D, c.DS_MAX_DRIVE_SHARE, c.DS_RADIUS_MILES,
-           c.GVWR_OT_THRESHOLD_TONNES, c.SUBSTANTIVE_DAY_MIN_SHARE
+           c.GVWR_OT_THRESHOLD_TONNES, c.SUBSTANTIVE_DAY_MIN_SHARE, c.EXPECTED_WORK_DAYS
     FROM scopes s
     LEFT JOIN FLEET_APP.LABOR.LABOR_CONFIG c
       ON (c.REGION = s.RG OR c.REGION = '*')
@@ -683,7 +804,8 @@ $$
       COALESCE(DS_MAX_DRIVE_SHARE, 0.50)     AS DS_DRIVE_MAX,
       COALESCE(DS_RADIUS_MILES, 100)         AS DS_RADIUS,
       COALESCE(GVWR_OT_THRESHOLD_TONNES, 4.536) AS GVWR_T,
-      COALESCE(SUBSTANTIVE_DAY_MIN_SHARE, 0.50) AS MIN_SHARE
+      COALESCE(SUBSTANTIVE_DAY_MIN_SHARE, 0.50) AS MIN_SHARE,
+      COALESCE(EXPECTED_WORK_DAYS, 5)        AS WORK_DAYS
     FROM cfg
   ),
   -- MIN_SHARE at region grain for the as-of trim below, which is region-only.
@@ -918,6 +1040,13 @@ $$
   proj AS (
     SELECT c.*,
            7 - c.DAYS_ELAPSED_C AS DAYS_REMAINING_C,
+           -- RUN RATE PER DAY WORKED, NOT PER CALENDAR DAY. Hours so far plus the
+           -- operator's own average day, times the days still expected: the
+           -- smaller of the calendar days left and the expected work days not
+           -- yet used. An operator who has already worked WORK_DAYS days projects
+           -- to their actual. The old form (hours / days elapsed * 7) assumed a
+           -- seven-day week and projected a five-day 50h driver to 70h.
+           --
            -- Clamped at 168, the number of hours a week contains. A run rate taken
            -- over very few elapsed days can otherwise project past what a week even
            -- holds, and a figure above 168 is not a forecast. The clamp is a floor
@@ -931,9 +1060,14 @@ $$
            -- regardless of how the input hours arise.
            ROUND(GREATEST(c.HOURS_TO_DATE,
                           LEAST(168, IFF(c.IS_CUR,
-                            DIV0(c.HOURS_TO_DATE, c.DAYS_ELAPSED_C) * 7,
+                            c.HOURS_TO_DATE
+                              + DIV0(c.HOURS_TO_DATE, c.DAYS_WORKED)
+                                * GREATEST(0, LEAST(7 - c.DAYS_ELAPSED_C,
+                                                    p.WORK_DAYS - c.DAYS_WORKED)),
                             c.HOURS_TO_DATE))), 2) AS PROJ_HOURS
     FROM calc c
+    JOIN params p
+      ON EQUAL_NULL(p.RG, c.REGION) AND EQUAL_NULL(p.VT, c.VEHICLE_TYPE)
   ),
   -- ==========================================================================
   -- Compliance layer

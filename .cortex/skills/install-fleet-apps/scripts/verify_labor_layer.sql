@@ -259,6 +259,30 @@ cfg_share AS (
   FROM FLEET_APP.LABOR.LABOR_CONFIG
   WHERE REGION = '*' AND VEHICLE_TYPE = '*'
 ),
+-- OVERNIGHT pings that land strictly INSIDE one of the same operator's duty
+-- periods, for CHECK 25. The HGV generator places sleeper rest inside a trip, so
+-- before F_FACT_DUTY_PERIOD_SCOPED split trips at their rests every one of these
+-- was inside a duty span and was paid as work (UsTexas: duty periods averaging
+-- 38.9h, max 87.8h). Strict inequality, because the split puts the rest's own
+-- first and last pings exactly ON the neighbouring duty boundaries.
+rest_in_duty AS (
+  SELECT COUNT(*) AS N
+  FROM TABLE(FLEET_APP.UNIFIED_FLEET.F_VW_FACT_VEHICLE_TELEMETRY_SCOPED($REGION, NULL::VARCHAR)) tm
+  JOIN TABLE(FLEET_APP.UNIFIED_FLEET.F_VW_FACT_TRIPS_SCOPED($REGION, NULL::VARCHAR)) t
+    ON t.TRIP_ID = tm.TRIP_ID
+  JOIN duty d
+    ON d.OPERATOR_ID = t.DRIVER_ID
+   AND EQUAL_NULL(d.VEHICLE_TYPE, t.VEHICLE_TYPE)
+   AND tm.TS > d.DUTY_START AND tm.TS < d.DUTY_END
+  WHERE tm.STATUS = 'OVERNIGHT'
+),
+-- The federal ceiling CHECK 26 and CHECK 27 compare against: 49 CFR 395.3(b),
+-- 70h in 8 days, the looser of the two limits, so a WARN is unambiguous.
+cfg_dot AS (
+  SELECT COALESCE(MAX(DOT_ONDUTY_LIMIT_8D), 70) AS DOT_MAX
+  FROM FLEET_APP.LABOR.LABOR_CONFIG
+  WHERE REGION = '*' AND VEHICLE_TYPE = '*'
+),
 cfg AS (
   SELECT COALESCE(MAX(HOURLY_RATE_MIN), 22.0) AS RMIN,
          COALESCE(MAX(GVWR_OT_THRESHOLD_TONNES), 4.536) AS GVWR_T,
@@ -507,4 +531,32 @@ SELECT * FROM (
                  - COALESCE((SELECT SUM(HOURS_TO_DATE) FROM TABLE(FLEET_APP.LABOR.F_FACT_LABOR_WEEK_SCOPED(
                             $REGION, NULL::VARCHAR, $WIN_FROM, $WIN_TO))), 0)) <= 0.5,
              'PASS', 'FAIL')
+  UNION ALL
+  -- FAIL-level: this layer's own rule, not a data-quality report. Sleeper rest
+  -- is off duty, so no overnight rest may sit inside a duty period.
+  SELECT 25, 'overnight rest is excluded from duty periods',
+         TO_VARCHAR((SELECT N FROM rest_in_duty)) || ' OVERNIGHT pings inside a duty period',
+         IFF((SELECT N FROM rest_in_duty) = 0, 'PASS', 'FAIL')
+  UNION ALL
+  -- WARN, not FAIL, for the same reason as CHECK 13 and 14: the cause is upstream
+  -- in the generated trips (Data Studio's work_week budget), and this layer
+  -- reporting it faithfully is correct. An industry reviewer read weeks above
+  -- this line as "over the US federal max", which is why it is surfaced at all.
+  SELECT 26, 'completed weeks stay under the federal on-duty ceiling (data quality)',
+         TO_VARCHAR((SELECT COUNT(*) FROM wk, cfg_dot
+                     WHERE NOT IS_CURRENT_WEEK AND NOT IS_PARTIAL_START AND NOT IS_PARTIAL_END
+                       AND HOURS_TO_DATE > cfg_dot.DOT_MAX))
+           || ' weeks over ' || TO_VARCHAR((SELECT DOT_MAX FROM cfg_dot)) || 'h, max '
+           || TO_VARCHAR(ROUND(COALESCE((SELECT MAX(HOURS_TO_DATE) FROM wk WHERE NOT IS_CURRENT_WEEK), 0), 1)) || 'h',
+         IFF((SELECT COUNT(*) FROM wk, cfg_dot
+              WHERE NOT IS_CURRENT_WEEK AND NOT IS_PARTIAL_START AND NOT IS_PARTIAL_END
+                AND HOURS_TO_DATE > cfg_dot.DOT_MAX) = 0, 'PASS', 'WARN')
+  UNION ALL
+  SELECT 27, 'current-week projections stay under the federal on-duty ceiling (data quality)',
+         TO_VARCHAR((SELECT COUNT(*) FROM wk, cfg_dot
+                     WHERE IS_CURRENT_WEEK AND PROJECTED_WEEK_HOURS > cfg_dot.DOT_MAX))
+           || ' projected over, avg '
+           || TO_VARCHAR(ROUND(COALESCE((SELECT AVG(PROJECTED_WEEK_HOURS) FROM wk WHERE IS_CURRENT_WEEK), 0), 1)) || 'h',
+         IFF((SELECT COUNT(*) FROM wk, cfg_dot
+              WHERE IS_CURRENT_WEEK AND PROJECTED_WEEK_HOURS > cfg_dot.DOT_MAX) = 0, 'PASS', 'WARN')
 ) ORDER BY CHK;
