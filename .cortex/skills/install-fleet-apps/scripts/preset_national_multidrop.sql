@@ -192,6 +192,8 @@ USING (
 
       "shift_overrun": { "enabled": true, "probability": 0.35, "max_hours": 2.0, "min_rest_hours": 9, "profile_multiplier": { "COMPLIANT": 0.6, "MILD": 1.0, "OUTLIER": 1.6 } },
 
+      "work_week": { "enabled": true, "max_duty_hours": 60, "window_days": 7, "max_consecutive_days": 6 },
+
       "detour": { "probability": 0.10, "max_detour_factor": 1.4 },
 
       "poi_categories": [

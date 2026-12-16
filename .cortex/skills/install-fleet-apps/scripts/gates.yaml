@@ -456,6 +456,13 @@ gates:
     negative: python3 .cortex/skills/install-fleet-apps/scripts/verify_shift_overrun_negative.py
     scope: static
     why: the generator's shift-overrun allowance escapes its roster or legal cap
+  - id: work_week
+    run: npx tsx verify_work_week.mts
+    cwd: .cortex/skills/install-fleet-apps/fleet_tools/user
+    needs: [npm-build:.cortex/skills/install-fleet-apps/fleet_tools/vendor/synapse, npm-ci:.cortex/skills/install-fleet-apps/fleet_tools/user]
+    negative: python3 .cortex/skills/install-fleet-apps/scripts/verify_work_week_negative.py
+    scope: static
+    why: generated drivers exceed the weekly on-duty cap or work without rest days
   - id: layer_gaps_probe
     run: npx tsx verify_layer_gaps.mts
     cwd: .cortex/skills/install-fleet-apps/fleet_tools/user

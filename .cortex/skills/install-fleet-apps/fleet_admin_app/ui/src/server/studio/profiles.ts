@@ -41,6 +41,8 @@ export const PROFILE_TEMPLATES: ProfileTemplate[] = [
       dwell: { origin: { median_min: 3, sigma: 0.5, max_min: 12, long_wait_probability: 0.08 }, destination: { median_min: 2, sigma: 0.4, max_min: 20, long_wait_probability: 0.05 }, idle: { median_min: 5, sigma: 0.5, max_min: 20, long_wait_probability: 0.08 } },
       detour: { probability: 0.05, max_detour_factor: 1.4 },
       shift_overrun: { enabled: true, probability: 0.4, max_hours: 2.5, min_rest_hours: 8, profile_multiplier: { COMPLIANT: 0.6, MILD: 1.0, OUTLIER: 1.6 } },
+      // Short haul: about 50h/week realised, never above 55h in any 7 days.
+      work_week: { enabled: true, max_duty_hours: 55, window_days: 7, max_consecutive_days: 5 },
       poi_categories: ['restaurant', 'bar', 'hotel', 'corporate_or_business_office', 'shopping_mall', 'hospital', 'airport', 'cafe', 'coffee_shop', 'lounge'],
       base_speed_kmh: { min: 30, max: 55 },
       // Without a category_map every POI fell through to the mapper's catch-all
@@ -113,6 +115,7 @@ export const PROFILE_TEMPLATES: ProfileTemplate[] = [
       delivery_sla: { target_minutes: 30, warning_minutes: 25 },
       detour: { probability: 0.03, max_detour_factor: 1.3 },
       shift_overrun: { enabled: true, probability: 0.4, max_hours: 2.5, min_rest_hours: 8, profile_multiplier: { COMPLIANT: 0.6, MILD: 1.0, OUTLIER: 1.6 } },
+      work_week: { enabled: true, max_duty_hours: 55, window_days: 7, max_consecutive_days: 5 },
       poi_categories: ['restaurant', 'fast_food_restaurant', 'cafe', 'bakery', 'pizzaria', 'casual_eatery', 'coffee_shop', 'sandwich_shop', 'chicken_restaurant'],
       base_speed_kmh: { min: 15, max: 22 },
       home_location_types: ['RESTAURANT'],
@@ -184,6 +187,9 @@ export const PROFILE_TEMPLATES: ProfileTemplate[] = [
       // correctly yields nothing. That is the intended precedence - an HGV driver
       // may finish a late route, but not by driving beyond their permitted hours.
       shift_overrun: { enabled: true, probability: 0.4, max_hours: 2.5, min_rest_hours: 8, profile_multiplier: { COMPLIANT: 0.6, MILD: 1.0, OUTLIER: 1.6 } },
+      // Long haul: 49 CFR 395.3(b) 70h/8-day limit for a carrier operating every
+      // day, with six-day rotations. Realised weeks land around 60-65h.
+      work_week: { enabled: true, max_duty_hours: 70, window_days: 8, max_consecutive_days: 6 },
       poi_categories: ['warehouse', 'gas_station', 'parking', 'storage_facility', 'b2b_transportation_and_storage_service', 'transportation_location', 'ground_transport_facility_or_service', 'industrial_facility_or_service'],
       base_speed_kmh: { min: 60, max: 85 },
       home_location_types: ['WAREHOUSE'],
@@ -324,6 +330,21 @@ export interface GenerationConfig {
     rest_hours_max: number;
     ping_interval_min_sec: number;
     ping_interval_max_sec: number;
+  };
+  // Weekly on-duty budget and rest days per driver (see engine/work-week.ts).
+  // Without it every vehicle-day is an independent operating-rate draw, so a
+  // driver can work every day of the horizon and weekly hours land wherever
+  // shift width x days drawn puts them - 80h+ on the UsTexas HGV dataset, over
+  // the US federal 60h/7-day limit. Omit the block (or enabled:false) to
+  // reproduce the historical behaviour exactly.
+  work_week?: {
+    enabled?: boolean;
+    /** Rolling-window on-duty cap in hours (49 CFR 395.3(b): 60 per 7 days, 70 per 8). */
+    max_duty_hours: number;
+    /** Length of the rolling window in days, including the current day. */
+    window_days: number;
+    /** Maximum consecutive work days before a forced day off (0 = no limit). */
+    max_consecutive_days: number;
   };
   battery?: { range_km: number; drain_per_km: number; recharge_threshold_pct: number };
   delivery_sla?: { target_minutes: number; warning_minutes: number };
